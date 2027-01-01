@@ -87,12 +87,18 @@ def _load(args) -> list:
     log_events = S.read_logs(S.read_file(args.logs), args.logs)
     _, metric_events = S.read_metric(S.read_file(args.metric), args.metric)
     deploy_events = S.read_deploy(S.read_file(args.deploy), args.deploy)
+    alert_events = (
+        S.read_alerts(S.read_file(args.alerts), args.alerts)
+        if getattr(args, "alerts", None)
+        else []
+    )
 
     groups = []
     for source, events in (
         ("log", log_events),
         ("metric", metric_events),
         ("deploy", deploy_events),
+        ("alert", alert_events),
     ):
         model = models.get(source, ClockModel(source=source))
         if (args.align, source) in _ANCHOR_FIRST and events:
@@ -107,6 +113,7 @@ def _add_source_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--metric", required=True, help="path to the metric series export")
     p.add_argument("--deploy", required=True, help="path to the deploy record export")
     p.add_argument("--align", required=True, help="path to the clock alignment config")
+    p.add_argument("--alerts", help="path to optional Prometheus/Alertmanager webhook JSON export")
 
 
 def _cmd_ingest(args) -> int:

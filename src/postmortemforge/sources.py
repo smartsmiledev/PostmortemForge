@@ -17,6 +17,8 @@ Export kinds:
 - deploy: a deploy record, one action per line in the form
       ISO8601 action ref=<ref>
   where action is one of deploy or rollback.
+- alerts: a Prometheus/Alertmanager webhook JSON export containing an
+  "alerts" array of alert objects with status, labels, startsAt, and endsAt.
 
 Timestamps are parsed as naive UTC seconds since the Unix epoch. Clock
 alignment (offset and skew) is applied later by clockalign, not here. Reading
@@ -26,6 +28,7 @@ is deliberately dumb: it records what the file says, verbatim, with location.
 from __future__ import annotations
 
 import datetime as _dt
+import json
 from dataclasses import dataclass, field
 from typing import Iterator
 
@@ -238,6 +241,162 @@ def read_deploy(text: str, path: str) -> list[Event]:
                 prov=Provenance(path, line_no, line_no),
             )
         )
+    return events
+
+
+_ZERO_ALERT_TS = "0001-01-01T00:00:00"
+
+
+def _is_zero_ts(token: str) -> bool:
+    return token in (f"{_ZERO_ALERT_TS}Z", f"{_ZERO_ALERT_TS}+00:00")
+
+
+def _skip_ws(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n and text[pos] in " \t\r\n":
+        pos += 1
+    return pos
+
+
+def _line_no(text: str, pos: int) -> int:
+    return text.count("\n", 0, pos) + 1
+
+
+def _alert_object_spans(text: str) -> list[tuple[int, int]]:
+    """Locate 1-based (start, end) line spans for each entry in top-level 'alerts'."""
+    decoder = json.JSONDecoder()
+    pos = _skip_ws(text, 0)
+    if pos >= len(text) or text[pos] != "{":
+        return []
+    pos = _skip_ws(text, pos + 1)
+    spans: list[tuple[int, int]] = []
+    while pos < len(text) and text[pos] != "}":
+        key, pos = decoder.raw_decode(text, pos)
+        pos = _skip_ws(text, pos)
+        if pos >= len(text) or text[pos] != ":":
+            return []
+        pos = _skip_ws(text, pos + 1)
+        if key == "alerts" and pos < len(text) and text[pos] == "[":
+            current: list[tuple[int, int]] = []
+            pos = _skip_ws(text, pos + 1)
+            while pos < len(text) and text[pos] != "]":
+                start = pos
+                _, end = decoder.raw_decode(text, pos)
+                current.append((_line_no(text, start), _line_no(text, max(start, end - 1))))
+                pos = _skip_ws(text, end)
+                if pos < len(text) and text[pos] == ",":
+                    pos = _skip_ws(text, pos + 1)
+                else:
+                    break
+            if pos < len(text) and text[pos] == "]":
+                pos += 1
+            spans = current
+        else:
+            _, pos = decoder.raw_decode(text, pos)
+        pos = _skip_ws(text, pos)
+        if pos < len(text) and text[pos] == ",":
+            pos = _skip_ws(text, pos + 1)
+        else:
+            break
+    return spans
+
+
+def _alert_event(
+    status: str,
+    raw_ts: float,
+    alertname: str,
+    labels: dict,
+    annotations: dict | None,
+    prov: Provenance,
+) -> Event:
+    attrs: dict = {
+        "status": status,
+        "alertname": alertname,
+        "labels": labels,
+    }
+    if annotations:
+        attrs["annotations"] = dict(annotations)
+    return Event(
+        raw_ts=raw_ts,
+        kind="alert",
+        text=f"{status} {alertname}",
+        attrs=attrs,
+        prov=prov,
+    )
+
+
+def read_alerts(text: str, path: str) -> list[Event]:
+    """Parse Prometheus/Alertmanager webhook JSON into alert Event records.
+
+    Expects a top-level JSON object with an ``alerts`` array. Each firing alert
+    emits a ``firing`` event at ``startsAt``. Each resolved alert emits its
+    ``firing`` event (deduplicated against matching firing entries by labels and
+    ``startsAt``) and a ``resolved`` event at ``endsAt``. Alertmanager's zero
+    sentinel timestamp (``0001-01-01T00:00:00Z``) is ignored for ``endsAt``.
+    """
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise SourceError(f"{path}:{exc.lineno}: invalid JSON: {exc.msg}") from exc
+    if not isinstance(payload, dict) or "alerts" not in payload:
+        raise SourceError(f"{path}: alert JSON must be an object with an 'alerts' list")
+    raw_alerts = payload["alerts"]
+    if not isinstance(raw_alerts, list):
+        raise SourceError(f"{path}: 'alerts' must be a list")
+
+    spans = _alert_object_spans(text)
+    events: list[Event] = []
+    seen_firing: set[tuple[tuple[tuple[str, str], ...], float]] = set()
+
+    for idx, entry in enumerate(raw_alerts):
+        line_start, line_end = spans[idx] if idx < len(spans) else (1, 1)
+        if not isinstance(entry, dict):
+            raise SourceError(f"{path}:{line_start}: alert entry must be an object")
+
+        raw_status = entry.get("status")
+        if not isinstance(raw_status, str):
+            raise SourceError(f"{path}:{line_start}: alert missing string 'status'")
+        status = raw_status.lower()
+        if status not in ("firing", "resolved"):
+            raise SourceError(f"{path}:{line_start}: alert status must be firing or resolved")
+
+        raw_labels = entry.get("labels", {})
+        if not isinstance(raw_labels, dict):
+            raise SourceError(f"{path}:{line_start}: alert 'labels' must be an object")
+        labels = dict(raw_labels)
+        alertname = str(labels.get("alertname") or "alert")
+
+        raw_annotations = entry.get("annotations")
+        if raw_annotations is not None and not isinstance(raw_annotations, dict):
+            raise SourceError(f"{path}:{line_start}: alert 'annotations' must be an object")
+
+        starts_at = entry.get("startsAt")
+        if not isinstance(starts_at, str) or not starts_at or _is_zero_ts(starts_at):
+            raise SourceError(f"{path}:{line_start}: alert missing valid 'startsAt'")
+        starts_ts = _parse_ts(starts_at, path, line_start)
+
+        prov = Provenance(path, line_start, line_end)
+        label_key = tuple(sorted((str(k), str(v)) for k, v in labels.items()))
+        firing_key = (label_key, starts_ts)
+
+        if status == "firing":
+            if firing_key not in seen_firing:
+                seen_firing.add(firing_key)
+                events.append(_alert_event("firing", starts_ts, alertname, labels, raw_annotations, prov))
+            continue
+
+        ends_at = entry.get("endsAt")
+        if not isinstance(ends_at, str) or not ends_at or _is_zero_ts(ends_at):
+            raise SourceError(f"{path}:{line_start}: resolved alert missing valid 'endsAt'")
+        ends_ts = _parse_ts(ends_at, path, line_start)
+        if ends_ts < starts_ts:
+            raise SourceError(f"{path}:{line_start}: alert 'endsAt' precedes 'startsAt'")
+
+        if firing_key not in seen_firing:
+            seen_firing.add(firing_key)
+            events.append(_alert_event("firing", starts_ts, alertname, labels, raw_annotations, prov))
+        events.append(_alert_event("resolved", ends_ts, alertname, labels, raw_annotations, prov))
+
     return events
 
 

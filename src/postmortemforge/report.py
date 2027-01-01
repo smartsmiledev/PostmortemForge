@@ -64,7 +64,7 @@ _GRID = "#cbd2d9"
 _WHITE = "#ffffff"
 
 _LANES = ("deploy", "metric", "log")
-_LANE_LABEL = {"deploy": "deploy", "metric": "metric", "log": "logs"}
+_LANE_LABEL = {"deploy": "deploy", "metric": "metric", "log": "logs", "alert": "alerts"}
 
 
 def _x_for_minute(minute: float, span_m: float, left: float, width: float) -> float:
@@ -87,7 +87,12 @@ def render_svg(timeline: Timeline) -> str:
     lane_gap = 8.0
     plot_w = 640.0
     width = left + plot_w + right_pad
-    n_lanes = len(_LANES)
+    lanes = (
+        _LANES + ("alert",)
+        if any(ae.source == "alert" for ae in timeline.events)
+        else _LANES
+    )
+    n_lanes = len(lanes)
     height = top + n_lanes * lane_h + (n_lanes - 1) * lane_gap + 72.0
 
     span_m = timeline.span_minutes()
@@ -95,7 +100,7 @@ def render_svg(timeline: Timeline) -> str:
         span_m = 1.0
 
     lane_y = {}
-    for i, lane in enumerate(_LANES):
+    for i, lane in enumerate(lanes):
         lane_y[lane] = top + i * (lane_h + lane_gap)
 
     parts: list[str] = []
@@ -124,7 +129,7 @@ def render_svg(timeline: Timeline) -> str:
     )
 
     # Lane backgrounds and labels.
-    for lane in _LANES:
+    for lane in lanes:
         y = lane_y[lane]
         parts.append(
             f'<rect x="{left:g}" y="{y:g}" width="{plot_w:g}" height="{lane_h:g}" '
@@ -204,7 +209,7 @@ def _tick_step(span_m: float) -> float:
 
 
 def _short_label(ae: AlignedEvent) -> str:
-    if ae.source == "deploy":
+    if ae.source in ("deploy", "alert"):
         return ae.event.text
     if ae.source == "metric":
         v = ae.event.attrs.get("value")

@@ -62,6 +62,99 @@ class TestSources(unittest.TestCase):
         with self.assertRaises(S.SourceError):
             S.read_metric("# metric m unit=ms threshold=1 direction=sideways\n", "m.txt")
 
+    def test_alerts_firing_and_zero_ends_at_ignored(self):
+        text = (
+            "{\n"
+            '  "alerts": [\n'
+            "    {\n"
+            '      "status": "firing",\n'
+            '      "labels": {"alertname": "HighErrorRate", "severity": "page"},\n'
+            '      "startsAt": "2026-03-01T08:01:00Z",\n'
+            '      "endsAt": "0001-01-01T00:00:00Z"\n'
+            "    }\n"
+            "  ]\n"
+            "}\n"
+        )
+        events = S.read_alerts(text, "alerts.json")
+        self.assertEqual(len(events), 1)
+        ev = events[0]
+        self.assertEqual(ev.kind, "alert")
+        self.assertEqual(ev.text, "firing HighErrorRate")
+        self.assertEqual(ev.attrs["status"], "firing")
+        self.assertEqual(ev.attrs["alertname"], "HighErrorRate")
+        self.assertEqual(ev.attrs["labels"]["severity"], "page")
+        self.assertEqual(iso_utc(ev.raw_ts), "2026-03-01T08:01:00Z")
+        self.assertEqual(ev.prov, Provenance("alerts.json", 3, 8))
+
+    def test_alerts_resolved_emits_firing_and_resolved_pair(self):
+        text = (
+            "{\n"
+            '  "alerts": [\n'
+            "    {\n"
+            '      "status": "resolved",\n'
+            '      "labels": {"alertname": "HighErrorRate", "service": "checkout"},\n'
+            '      "annotations": {"summary": "Error rate above 5%"},\n'
+            '      "startsAt": "2026-03-01T08:01:00Z",\n'
+            '      "endsAt": "2026-03-01T08:05:30Z"\n'
+            "    }\n"
+            "  ]\n"
+            "}\n"
+        )
+        events = S.read_alerts(text, "alerts.json")
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0].text, "firing HighErrorRate")
+        self.assertEqual(iso_utc(events[0].raw_ts), "2026-03-01T08:01:00Z")
+        self.assertEqual(events[0].attrs["annotations"]["summary"], "Error rate above 5%")
+        self.assertEqual(events[1].text, "resolved HighErrorRate")
+        self.assertEqual(iso_utc(events[1].raw_ts), "2026-03-01T08:05:30Z")
+        self.assertEqual(events[0].prov, Provenance("alerts.json", 3, 9))
+        self.assertEqual(events[1].prov, Provenance("alerts.json", 3, 9))
+
+    def test_alerts_deduplicates_matching_firing_entry(self):
+        text = (
+            '{"alerts": ['
+            '{"status": "firing", "labels": {"alertname": "HighErrorRate"}, '
+            '"startsAt": "2026-03-01T08:01:00Z"}, '
+            '{"status": "resolved", "labels": {"alertname": "HighErrorRate"}, '
+            '"startsAt": "2026-03-01T08:01:00Z", "endsAt": "2026-03-01T08:04:00Z"}'
+            "]}"
+        )
+        events = S.read_alerts(text, "alerts.json")
+        self.assertEqual([(e.attrs["status"], iso_utc(e.raw_ts)) for e in events], [
+            ("firing", "2026-03-01T08:01:00Z"),
+            ("resolved", "2026-03-01T08:04:00Z"),
+        ])
+
+    def test_alerts_empty_list_and_nested_alerts_key(self):
+        self.assertEqual(S.read_alerts('{"alerts": []}', "a.json"), [])
+        nested = (
+            '{"meta": {"alerts": [1, 2]}, "alerts": ['
+            '{"status": "firing", "labels": {"alertname": "DiskFull"}, '
+            '"startsAt": "2026-03-01T08:02:00Z"}]}'
+        )
+        events = S.read_alerts(nested, "a.json")
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].text, "firing DiskFull")
+        self.assertEqual(events[0].prov, Provenance("a.json", 1, 1))
+
+    def test_alerts_rejects_malformed_inputs(self):
+        bad_payloads = [
+            "not json",
+            "[]",
+            "{}",
+            '{"alerts": "nope"}',
+            '{"alerts": [123]}',
+            '{"alerts": [{"labels": {"alertname": "X"}, "startsAt": "2026-03-01T08:00:00Z"}]}',
+            '{"alerts": [{"status": "silenced", "startsAt": "2026-03-01T08:00:00Z"}]}',
+            '{"alerts": [{"status": "firing", "startsAt": "not-a-time"}]}',
+            '{"alerts": [{"status": "resolved", "startsAt": "2026-03-01T08:00:00Z"}]}',
+            '{"alerts": [{"status": "resolved", "startsAt": "2026-03-01T08:00:00Z", "endsAt": "0001-01-01T00:00:00Z"}]}',
+            '{"alerts": [{"status": "resolved", "startsAt": "2026-03-01T08:05:00Z", "endsAt": "2026-03-01T08:01:00Z"}]}',
+        ]
+        for payload in bad_payloads:
+            with self.assertRaises(S.SourceError, msg=payload):
+                S.read_alerts(payload, "bad.json")
+
 
 class TestClockAlign(unittest.TestCase):
     def test_offset_only(self):
@@ -273,6 +366,44 @@ class TestCli(unittest.TestCase):
             self.assertEqual(main(["timeline", *self._args(), "--out", str(out)]), 1)
             self.assertTrue(out.exists())
             self.assertIn("T+", out.read_text(encoding="utf-8"))
+
+    def test_timeline_and_svg_with_alerts_flag(self):
+        import tempfile
+        from pathlib import Path
+
+        from postmortemforge.cli import main
+        alerts_json = (
+            "{\n"
+            '  "alerts": [\n'
+            "    {\n"
+            '      "status": "resolved",\n'
+            '      "labels": {"alertname": "HighErrorRate"},\n'
+            '      "startsAt": "2026-03-01T08:01:30Z",\n'
+            '      "endsAt": "2026-03-01T08:05:45Z"\n'
+            "    }\n"
+            "  ]\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            alerts = Path(tmp) / "alerts.json"
+            alerts.write_text(alerts_json, encoding="utf-8")
+            out_txt = Path(tmp) / "timeline.txt"
+            out_svg = Path(tmp) / "timeline.svg"
+            self.assertEqual(
+                main(["timeline", *self._args(), "--alerts", str(alerts), "--out", str(out_txt)]),
+                1,
+            )
+            rendered = out_txt.read_text(encoding="utf-8")
+            self.assertIn("firing HighErrorRate", rendered)
+            self.assertIn("resolved HighErrorRate", rendered)
+            self.assertEqual(
+                main(["timeline", *self._args(), "--alerts", str(alerts), "--svg", str(out_svg)]),
+                1,
+            )
+            svg = out_svg.read_text(encoding="utf-8")
+            self.assertIn(">alerts<", svg)
+            self.assertIn("firing HighErrorRate", svg)
+            self.assertIn("resolved HighErrorRate", svg)
 
     def test_draft_returns_findings(self):
         from postmortemforge.cli import main
